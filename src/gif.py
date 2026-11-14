@@ -57,19 +57,9 @@ async def daily_gif():
 @commands.command(name='gif')
 async def gif(ctx):
     print(f'Received gif command: {ctx.message.content}')
+
     if not gif_urls:
         await ctx.send("No GIFs found or the list hasn't been updated yet.")
         return
-    
-    for _ in range(10):
-        gif_url = random.choice(gif_urls)
-        embed = discord.Embed()
-        embed.set_image(url=gif_url)
-        
-        message = await ctx.send(embed=embed)
-        if message.embeds and message.embeds[0].image:
-            return
-        else:
-            await message.delete()
-    
-    await ctx.send("Couldn't find an embeddable GIF.")
+
+    await ctx.send(random.choice(gif_urls))
