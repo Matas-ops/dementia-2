@@ -8,6 +8,12 @@ BOT_TOKEN, GIF_CHANNEL_ID, BOT_CHANNEL_ID should be stored in .env file at root 
 
 GIF_CHANNEL_ID is where the bot can grab all available gifs and display one of them randomly
 
+GENERAL_CHANNEL_ID and YOUTUBE_CHANNELS are optional. When both are set, the bot checks the listed YouTube channels every 2 minutes and posts the livestream link to GENERAL_CHANNEL_ID once per stream when one goes live. YOUTUBE_CHANNELS is a comma separated list of @handles, channel ids (UC...) or channel URLs, for example:
+
+YOUTUBE_CHANNELS=@somechannel,UCxxxxxxxxxxxxxxxxxxxxxx
+
+No YouTube API key is needed: the bot reads each channel's public /live page.
+
 Project contains server to satisfy google cloud
 
 ## Example for running docker
