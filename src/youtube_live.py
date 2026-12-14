@@ -13,8 +13,11 @@ bot = None
 # Video ids already announced, so each stream is posted only once
 announced_video_ids = set()
 
-# Last reported status per YouTube channel, so a problem is logged when it starts, not every 2 minutes
+# Last reported status per YouTube channel, so a problem is logged when it starts, not on every check
 last_status = {}
+
+# How often each YouTube channel's /live page is checked
+CHECK_INTERVAL_MINUTES = 30
 
 # How many recent messages to search for an existing link after a restart
 HISTORY_LOOKBACK = 100
@@ -104,7 +107,7 @@ def parse_live_video_id(html):
 
 
 def report(youtube_channel, status, level, message):
-    """Logs a channel's status only when it changes, so the log isn't flooded every 2 minutes."""
+    """Logs a channel's status only when it changes, so the log isn't flooded on every check."""
     key = (status, message) if level >= logging.WARNING else status
     if last_status.get(youtube_channel) == key:
         log.debug(message)
@@ -172,7 +175,7 @@ async def post_livestream(channel, youtube_channel, video_id):
                       f"(does the bot have Send Messages permission there?)")
 
 
-@tasks.loop(minutes=2)
+@tasks.loop(minutes=CHECK_INTERVAL_MINUTES)
 async def check_livestreams():
     if not YOUTUBE_CHANNELS:
         log.warning("No YouTube channels to check, YOUTUBE_CHANNELS is empty")
@@ -199,7 +202,7 @@ async def check_livestreams():
 @check_livestreams.before_loop
 async def before_check_livestreams():
     await bot.wait_until_ready()
-    log.info(f"Livestream alerts on: checking {', '.join(YOUTUBE_CHANNELS)} every 2 minutes, "
+    log.info(f"Livestream alerts on: checking {', '.join(YOUTUBE_CHANNELS)} every {CHECK_INTERVAL_MINUTES} minutes, "
              f"posting to channel {GENERAL_CHANNEL_ID}")
 
 
