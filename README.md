@@ -14,6 +14,8 @@ YOUTUBE_CHANNELS=@somechannel,UCxxxxxxxxxxxxxxxxxxxxxx
 
 No YouTube API key is needed: the bot reads each channel's public /live page.
 
+The bot logs when livestream alerts are on or off at startup, each channel's live status when it changes, and a warning or error with the reason when a check or a post fails (wrong channel, HTTP error, YouTube's cookie consent or bot check page, missing Discord permissions). See them with `docker logs <container>`.
+
 Project contains server to satisfy google cloud
 
 ## Example for running docker
