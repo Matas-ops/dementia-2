@@ -192,8 +192,8 @@ async def fetch_stream_ids(session, youtube_channel):
     """
     Returns the video ids of a channel's scheduled and live streams.
 
-    /streams lists all of them. /live shows only one, but it is a much simpler page to read,
-    so it still finds a stream if YouTube changes the layout of /streams.
+    Neither page is enough alone. /streams lists all of them, but for a few channels it leaves out
+    the scheduled ones. /live shows only one stream, and sometimes none while /streams lists some.
     """
     video_ids = []
 
