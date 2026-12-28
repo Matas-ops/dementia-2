@@ -1,3 +1,4 @@
+from datetime import datetime
 from discord.ext import tasks
 from urllib.parse import urlparse
 import aiohttp
@@ -11,14 +12,15 @@ GENERAL_CHANNEL_ID = None
 YOUTUBE_CHANNELS = []
 bot = None
 
-# Video ids already announced, so each stream is posted only once
-announced_video_ids = set()
+# Status ("upcoming" or "live") each stream was last announced with, by video id.
+# A stream is posted when it is scheduled and once more when it goes live.
+announced = {}
 
 # Last reported status per YouTube page, so a problem is logged when it starts, not on every check
 last_status = {}
 
 # How often each YouTube channel is checked
-CHECK_INTERVAL_MINUTES = 30
+CHECK_INTERVAL_MINUTES = 20
 
 # How many recent messages to search for an existing link, so a restart doesn't repost streams.
 # A stream can be scheduled weeks ahead, so its link may be far back by the time it ends.
@@ -37,11 +39,14 @@ CANONICAL_WATCH_PATTERN = re.compile(
     r'<link rel="canonical" href="https://www\.youtube\.com/watch\?v=([\w-]{11})"')
 CANONICAL_ANY_PATTERN = re.compile(r'<link rel="canonical" href="([^"]+)"')
 # isLiveNow is in the player response, which YouTube leaves out when it asks the server to prove it isn't a bot.
-# isLive is also in the page data (the "watching now" counter), which is still there in that case.
+# isLive is also in the page data (the viewer counter), which is still there in that case. A scheduled stream
+# has that counter too ("2 waiting"), so its "Scheduled for" date has to be ruled out first.
 LIVE_NOW_PATTERN = re.compile(r'"isLiveNow":\s*true')
 IS_LIVE_PATTERN = re.compile(r'"isLive":\s*true')
-UPCOMING_PATTERN = re.compile(r'"isUpcoming":\s*true')
+UPCOMING_PATTERN = re.compile(r'"isUpcoming":\s*true|"dateText":\s*{"simpleText":\s*"Scheduled for')
 BOT_CHECK_PATTERN = re.compile(r'"status":\s*"LOGIN_REQUIRED"|confirm you(?:\'|\\u0027|&#39;)re not a bot')
+# When a live stream really started, not when it was scheduled to
+START_TIME_PATTERN = re.compile(r'"liveBroadcastDetails":\s*{[^{}]*"startTimestamp":\s*"([^"]+)"')
 INITIAL_DATA_PATTERN = re.compile(r'ytInitialData\s*=\s*(?={)')
 CHANNEL_ID_PATTERN = re.compile(r'UC[\w-]{22}')
 
@@ -75,6 +80,10 @@ def channel_url(channel):
     return f'https://www.youtube.com/@{channel}'
 
 
+def watch_url(video_id):
+    return f'https://www.youtube.com/watch?v={video_id}'
+
+
 def find_values(node, key):
     """Yields every value stored under key, at any depth of parsed JSON."""
     if isinstance(node, dict):
@@ -90,40 +99,44 @@ def find_values(node, key):
 
 def parse_streams_page(html):
     """
-    Returns (status, video_ids, detail) for a channel's /streams page (its Live tab).
+    Returns (status, streams, detail) for a channel's /streams page (its Live tab).
 
-    The tab lists scheduled, live and past streams. Only the scheduled and live ones are returned.
+    The tab lists scheduled, live and past streams. Only the scheduled and live ones are returned,
+    as a dict of video id to "upcoming" or "live".
     """
     match = INITIAL_DATA_PATTERN.search(html)
     if not match:
-        return "unrecognized", [], f"no ytInitialData in the page ({len(html)} bytes)"
+        return "unrecognized", {}, f"no ytInitialData in the page ({len(html)} bytes)"
     try:
         data, _ = json.JSONDecoder().raw_decode(html, match.end())
     except ValueError as e:
-        return "unrecognized", [], f"ytInitialData isn't valid JSON: {e}"
+        return "unrecognized", {}, f"ytInitialData isn't valid JSON: {e}"
 
     # A channel without a Live tab gets its home page instead, which can feature other channels' streams
     tab = next((t for t in find_values(data, "tabRenderer") if t.get("selected")), None)
     if tab is None:
-        return "unrecognized", [], "no selected tab in the page"
+        return "unrecognized", {}, "no selected tab in the page"
     tab_urls = find_values(tab.get("endpoint"), "url")
     if not any(isinstance(url, str) and url.endswith("/streams") for url in tab_urls):
-        return "none", [], None
+        return "none", {}, None
 
-    video_ids = []
+    streams = {}
     # YouTube is moving from videoRenderer to lockupViewModel, and either can be served
     for video in find_values(tab.get("content"), "videoRenderer"):
         styles = [o.get("style") for o in find_values(video, "thumbnailOverlayTimeStatusRenderer")]
-        if "upcomingEventData" in video or "UPCOMING" in styles or "LIVE" in styles:
-            video_ids.append(video.get("videoId"))
+        if "LIVE" in styles:
+            streams[video.get("videoId")] = "live"
+        elif "upcomingEventData" in video or "UPCOMING" in styles:
+            streams[video.get("videoId")] = "upcoming"
     for video in find_values(tab.get("content"), "lockupViewModel"):
         badges = list(find_values(video.get("contentImage"), "thumbnailBadgeViewModel"))
-        if any(str(b.get("text")).lower() == "upcoming" or b.get("badgeStyle") == "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE"
-               for b in badges):
-            video_ids.append(video.get("contentId"))
+        if any(b.get("badgeStyle") == "THUMBNAIL_OVERLAY_BADGE_STYLE_LIVE" for b in badges):
+            streams[video.get("contentId")] = "live"
+        elif any(str(b.get("text")).lower() == "upcoming" for b in badges):
+            streams[video.get("contentId")] = "upcoming"
 
-    video_ids = [v for v in dict.fromkeys(video_ids) if v]
-    return ("found" if video_ids else "none"), video_ids, None
+    streams.pop(None, None)
+    return ("found" if streams else "none"), streams, None
 
 
 def parse_live_page(html):
@@ -188,14 +201,14 @@ async def fetch_page(session, youtube_channel, url):
         return None
 
 
-async def fetch_stream_ids(session, youtube_channel):
+async def fetch_streams(session, youtube_channel):
     """
-    Returns the video ids of a channel's scheduled and live streams.
+    Returns a channel's scheduled and live streams, as a dict of video id to "upcoming" or "live".
 
     Neither page is enough alone. /streams lists all of them, but for a few channels it leaves out
     the scheduled ones. /live shows only one stream, and sometimes none while /streams lists some.
     """
-    video_ids = []
+    streams = {}
 
     url = channel_url(youtube_channel) + '/streams'
     html = await fetch_page(session, youtube_channel, url)
@@ -204,15 +217,16 @@ async def fetch_stream_ids(session, youtube_channel):
             status, found, detail = parse_streams_page(html)
         except Exception as e:
             # A changed layout must not stop the /live check below or the other channels
-            status, found, detail = "unrecognized", [], f"unexpected page layout: {type(e).__name__}: {e}"
+            status, found, detail = "unrecognized", {}, f"unexpected page layout: {type(e).__name__}: {e}"
         if status == "unrecognized":
             report(url, status, logging.WARNING, f"Couldn't read the streams of {youtube_channel} ({url}): {detail}")
         elif found:
             report(url, status, logging.INFO,
-                   f"{youtube_channel} has scheduled or live streams: {', '.join(found)}")
+                   f"{youtube_channel} has scheduled or live streams: "
+                   f"{', '.join(f'{video_id} ({state})' for video_id, state in found.items())}")
         else:
             report(url, status, logging.INFO, f"{youtube_channel} has no scheduled or live streams on {url}")
-        video_ids += found
+        streams.update(found)
 
     url = channel_url(youtube_channel) + '/live'
     html = await fetch_page(session, youtube_channel, url)
@@ -220,42 +234,72 @@ async def fetch_stream_ids(session, youtube_channel):
         status, video_id, detail = parse_live_page(html)
         if status in ("live", "upcoming"):
             report(url, status, logging.INFO, f"{youtube_channel} has a stream on {url} ({status}): {video_id}")
-            video_ids.append(video_id)
+            # The pages can disagree for a moment while a stream starts, and then it is live
+            if status == "live" or video_id not in streams:
+                streams[video_id] = status
         elif status in ("offline", "not_live"):
             report(url, "offline", logging.INFO, f"{youtube_channel} has no scheduled or live stream on {url}")
         else:
             report(url, status, logging.WARNING, f"Couldn't read the live page of {youtube_channel} ({url}): {detail}")
 
-    return list(dict.fromkeys(video_ids))
+    return streams
+
+
+async def fetch_start_time(session, youtube_channel, video_id):
+    """Returns when a live stream started, or None if that can't be read."""
+    html = await fetch_page(session, youtube_channel, watch_url(video_id))
+    match = START_TIME_PATTERN.search(html or "")
+    try:
+        return datetime.fromisoformat(match.group(1)) if match else None
+    except ValueError:
+        return None
 
 
 async def find_posted(channel, video_ids):
-    """Returns which of the video ids already have a link in the Discord channel's recent messages."""
-    posted = set()
+    """Returns when each video id's link was last posted in the Discord channel, for those that were."""
+    posted = {}
     try:
+        # Newest first, so the first match is the last post
         async for msg in channel.history(limit=HISTORY_LOOKBACK):
-            posted.update(v for v in video_ids if v in msg.content)
+            for video_id in video_ids:
+                if video_id in msg.content:
+                    posted.setdefault(video_id, msg.created_at)
     except Exception:
         # Without history access a restart may repost a stream, which beats never posting it
         log.warning(f"Failed to read the history of #{channel}, so a stream may be posted twice", exc_info=True)
     return posted
 
 
-async def post_new_streams(channel, youtube_channel, video_ids):
-    new_ids = [v for v in video_ids if v not in announced_video_ids]
-    if not new_ids:
-        return
+async def needs_post(session, youtube_channel, video_id, status, posted_at):
+    """Whether a stream this run of the bot hasn't announced yet still has to be posted."""
+    if posted_at is None:
+        return True
+    if status != "live":
+        return False
+    # The link is already there from before a restart. If it is older than the stream's start,
+    # it was posted when the stream was scheduled, and the live post is still missing.
+    started_at = await fetch_start_time(session, youtube_channel, video_id)
+    if started_at is None:
+        log.warning(f"Couldn't read when {video_id} of {youtube_channel} started, so its link isn't posted again")
+        return False
+    return posted_at < started_at
 
+
+async def post_streams(session, channel, youtube_channel, streams):
+    new = {v: status for v, status in streams.items() if announced.get(v) not in (status, "live")}
     # After a restart the streams may already have been posted
-    posted = await find_posted(channel, new_ids)
-    for video_id in new_ids:
+    unknown = [v for v in new if v not in announced]
+    posted = await find_posted(channel, unknown) if unknown else {}
+
+    for video_id, status in new.items():
         try:
-            if video_id in posted:
-                log.info(f"Livestream {video_id} of {youtube_channel} was already posted in #{channel}")
+            if video_id in announced or await needs_post(session, youtube_channel, video_id, status,
+                                                         posted.get(video_id)):
+                await channel.send(watch_url(video_id))
+                log.info(f"Posted livestream of {youtube_channel} to #{channel}: {video_id} ({status})")
             else:
-                await channel.send(f"https://www.youtube.com/watch?v={video_id}")
-                log.info(f"Posted livestream of {youtube_channel} to #{channel}: {video_id}")
-            announced_video_ids.add(video_id)
+                log.info(f"Livestream {video_id} of {youtube_channel} ({status}) was already posted in #{channel}")
+            announced[video_id] = status
         except Exception:
             log.exception(f"Failed to post livestream {video_id} of {youtube_channel} to #{channel} "
                           f"(does the bot have Send Messages permission there?)")
@@ -278,8 +322,8 @@ async def check_livestreams():
         timeout = aiohttp.ClientTimeout(total=20)
         async with aiohttp.ClientSession(headers=HEADERS, timeout=timeout) as session:
             for youtube_channel in YOUTUBE_CHANNELS:
-                video_ids = await fetch_stream_ids(session, youtube_channel)
-                await post_new_streams(channel, youtube_channel, video_ids)
+                streams = await fetch_streams(session, youtube_channel)
+                await post_streams(session, channel, youtube_channel, streams)
     except Exception:
         log.exception("Livestream check failed")
 
