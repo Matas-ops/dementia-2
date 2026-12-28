@@ -20,7 +20,7 @@ announced = {}
 last_status = {}
 
 # How often each YouTube channel is checked
-CHECK_INTERVAL_MINUTES = 30
+CHECK_INTERVAL_MINUTES = 20
 
 # How many recent messages to search for an existing link, so a restart doesn't repost streams.
 # A stream can be scheduled weeks ahead, so its link may be far back by the time it ends.
